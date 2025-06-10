@@ -77,13 +77,16 @@ create_wrapper() {
 	COLABFOLD_INPUT=$2
 	COLABFOLD_ARGS_LIST=$3
 
-	script="${TMPDIR}/colabfold_${COUNT}.sh"
+	#script="${TMPDIR}/colabfold_${COUNT}.sh"
+	script="scripts/colabfold_${COUNT}.sh"
 
 	# SGE directives have ## rather than #$ to we can qsub the current script without these 
 	# being interpreted, then correct them with sed before submitting the wrapper...
 
 cat<<EOF > $script
 #!/bin/env bash
+
+set -x
 
 ## -adds l_hard gpu 1
 ## -adds l_hard cuda.0.name 'NVIDIA A40'
@@ -92,20 +95,21 @@ cat<<EOF > $script
 ## -o colabfold_logs/\$JOB_NAME.o\$JOB_ID
 ## -cwd
 
+COMPARISON=$(echo ${COLABFOLD_INPUT}|sed 's/.a3m//')
+
 echo "Hostname: $HOSTNAME"
 echo "GPU: $CUDA_VISIBLE_DEVICES"
 echo "INPUT_FILE=${COLABFOLD_INPUT}"
 echo "COLABFOLD_ARGS=${COLABFOLD_ARGS[@]}"
+echo "COMPARISON=${COMPARISON}"
 
-COMPARISON=$(echo ${COLABFOLD_INPUT}|sed 's/.a3m//')
+mkdir -p colabfold_predictions/$(echo ${COLABFOLD_INPUT}|sed 's/.a3m//')
+cp -v colabfold_output/${COLABFOLD_INPUT} \$TMPDIR
 
-mkdir -p colabfold_predictions/${COMPARISON}
-cp -v colabfold_output/${COLABFOLD_INPUT} $TMPDIR
+singularity exec --nv -B \$TMPDIR:/mnt/output ${IMAGE} \
+	colabfold_batch ${COLABFOLD_ARGS_LIST[@]} \$TMPDIR/${COLABFOLD_INPUT} \$TMPDIR
 
-singularity exec --nv -B $TMPDIR:/mnt/output ${IMAGE} \
-	colabfold_batch ${COLABFOLD_ARGS_LIST[@]} $TMPDIR/${COLABFOLD_INPUT} $TMPDIR
-
-cp -v $TMPDIR/* colabfold_predictions/${COMPARISON}
+cp -v \$TMPDIR/* colabfold_predictions/$(echo ${COLABFOLD_INPUT}|sed 's/.a3m//')
 
 EOF
 
@@ -147,12 +151,12 @@ if [[ ! -e "$INPUT" ]]; then
 	exit 1
 fi
 
-if [[ -z "${JOB_ID}" || "${REQUEST}" == "QRLOGIN" ]]; then
-	echo "This script must be submitted as a batch job to the scheduler"
-	echo "i.e. qsub $0 $@"
-
-	exit 1
-fi
+#if [[ -z "${JOB_ID}" || "${REQUEST}" == "QRLOGIN" ]]; then
+#	echo "This script must be submitted as a batch job to the scheduler"
+#	echo "i.e. qsub $0 $@"
+#
+#	exit 1
+#fi
 
 read -a COLABFOLD_ARGS_LIST <<< "$COLABFOLD_ARGS"
 read -a MMSEQS_ARGS_LIST <<< "$MMSEQS_ARGS"
@@ -219,6 +223,7 @@ else
 	# so rename each of these to the SEQ_ID.a3m, which is then used by the alphafold
 	# output filenaming
 
+	mkdir -p scripts
 	readarray -t A3M_LIST < <(ls colabfold_output/*a3m)
 	for A3M in ${A3M_LIST[@]}; do
 		index=$(basename ${A3M}|sed 's/.a3m//')
