@@ -8,14 +8,19 @@
 
 #$ -j y
 #$ -o colabfold_db_logs/$JOB_NAME.$JOB_ID
-#$ -jc long
+#$ -jc rhel9
+#$ -mods l_hard hostname gpu-36.compute.dundee.ac.uk
 #$ -adds l_hard gpu 1
 #$ -adds l_hard cuda.0.name 'NVIDIA A40'
 
-VERSION="1.5.2"
+set -ex
 
-# Current A40 nodes are gpu-34-gpu52
-NODES=$(seq 34 52)
+VERSION="1.5.5"
+
+# Current A40 nodes are gpu-34-gpu38 and gpu-40-gpu52
+NODES_1=$(seq 34 38)
+NODES_2=$(seq 40 52)
+NODES=($NODES_1 $NODES_2)
 
 if [[ "$USER" != "dbadmin" ]]; then
 	echo "Please submit this script as the dbadmin user"
@@ -30,8 +35,17 @@ echo "HOSTNAME=$HOSTNAME"
 
 ARIA_NUM_CONN=8
 
-db_dir="/opt/colabfold/${VERSION}"
-discoba_dir="/opt/colabfold/discoba"
+PDB_SERVER="${2:-"rsync.wwpdb.org::ftp"}"
+PDB_PORT="${3:-"33444"}"
+PDB_AWS_DOWNLOAD="${4:-}"
+PDB_AWS_SNAPSHOT="20240101"
+UNIREF30DB="${UNIREF30DB:-"uniref30_2302"}"
+CFDB="${CFDB:-"colabfold_envdb_202108"}"
+
+db_dir="/opt/data/colabfold/${VERSION}"
+#if [ ! -z $db_dir ] && [ -d "$db_dir" ]; then
+#  rm -r ${db_dir}
+#fi
 
 ######################################################################
 #
@@ -53,10 +67,11 @@ downloadFile() {
     set +e
     FILENAME=$(basename "${OUTPUT}")
     DIR=$(dirname "${OUTPUT}")
-    aria2c --max-connection-per-server="$ARIA_NUM_CONN" --allow-overwrite=true -o "$FILENAME" -d "$DIR" "$URL" && set -e && return 0
+    echo "aria2c --all-proxy=${http_proxy} --max-connection-per-server="$ARIA_NUM_CONN" --allow-overwrite=true -o "$FILENAME" -d "$DIR" "$URL" && set -e && return 0"
+    aria2c --all-proxy={http_proxy} --max-connection-per-server="$ARIA_NUM_CONN" --allow-overwrite=true -o "$FILENAME" -d "$DIR" "$URL" && set -e && return 0
     
     set -e
-    fail "Could not download $URL to $OUTPUT"
+    echo "Could not download $URL to $OUTPUT"
 }
 
 ######################################################################
@@ -75,95 +90,89 @@ download_colabfold_db() {
   mkdir -p $db_dir
   cd $db_dir
 
-  {
-    if [ ! -f UNIREF30_READY ]; then
-      downloadFile "https://wwwuser.gwdg.de/~compbiol/colabfold/uniref30_2202.tar.gz" "uniref30_2202.tar.gz"
-      tar xzvf "uniref30_2202.tar.gz"
-      mmseqs tsv2exprofiledb "uniref30_2202" "uniref30_2202_db"
-      mmseqs createindex "uniref30_2202_db" tmp1 --remove-tmp-files 1
-      if [ -e uniref30_2202_db_mapping ]; then
-        ln -sf uniref30_2202_db_mapping uniref30_2202_db.idx_mapping
-      fi
-      if [ -e uniref30_2202_db_taxonomy ]; then
-        ln -sf uniref30_2202_db_taxonomy uniref30_2202_db.idx_taxonomy
-      fi
-      rm -r tmp1
-      rm -f uniref30_2202.tar.gz
-      touch UNIREF30_READY
-    fi
-  }&
+  # Make MMseqs2 merge the databases to avoid spamming the folder with files
+  export MMSEQS_FORCE_MERGE=1
+  GPU=1
+  GPU_PAR="--gpu 1"
+  GPU_INDEX_PAR=" --split 1 --index-subset 2"
 
-  {
-    if [ ! -f COLABDB_READY ]; then
-      downloadFile "https://wwwuser.gwdg.de/~compbiol/colabfold/colabfold_envdb_202108.tar.gz" "colabfold_envdb_202108.tar.gz"
-      tar xzvf "colabfold_envdb_202108.tar.gz"
-      mmseqs tsv2exprofiledb "colabfold_envdb_202108" "colabfold_envdb_202108_db"
-      mmseqs createindex "colabfold_envdb_202108_db" tmp2 --remove-tmp-files 1
-      rm -r tmp2
-      rm -f colabfold_envdb_202108.tar.gz
-      touch COLABDB_READY
-    fi
-  }&
+  if [ ! -f DOWNLOADS_READY ]; then
+    # new prebuilt GPU+CPU databases, that don't require calling tsv2exprofiledb
+    downloadFile "https://opendata.mmseqs.org/colabfold/${UNIREF30DB}.db.tar.gz" "${UNIREF30DB}.tar.gz"
+    downloadFile "https://opendata.mmseqs.org/colabfold/${CFDB}.db.tar.gz" "${CFDB}.tar.gz"
 
-  {
-    if [ ! -f PDB_READY ]; then
-      downloadFile "https://wwwuser.gwdg.de/~compbiol/colabfold/pdb70_220313.fasta.gz" "pdb70_220313.fasta.gz"
-      mmseqs createdb pdb70_220313.fasta.gz pdb70_220313
-      mmseqs createindex pdb70_220313 tmp3 --remove-tmp-files 1
-      rm -r tmp3
-      rm -f pdb70_220313.fasta.gz
-      touch PDB_READY
-    fi
-  }&
-
-  {
-    if [ ! -f PDB70_READY ]; then
-      downloadFile "https://wwwuser.gwdg.de/~compbiol/data/hhsuite/databases/hhsuite_dbs/pdb70_from_mmcif_220313.tar.gz" "pdb70_from_mmcif_220313.tar.gz"
-      tar xzvf pdb70_from_mmcif_220313.tar.gz pdb70_a3m.ffdata pdb70_a3m.ffindex
-      rm -f pdb70_from_mmcif_220313.tar.gz
-      touch PDB70_READY
-    fi
-  }&
-
-  {
-    if [ ! -f PDB_MMCIF_READY ]; then
-      mkdir -p pdb/divided
-      mkdir -p pdb/obsolete
-      rsync -av --delete /cluster/gjb_lab/db/NOBACK/mirrors/pdb/data/structures/divided/mmCIF pdb/divided
-      rsync -av --delete /cluster/gjb_lab/db/NOBACK/mirrors/pdb/data/structures/obsolete/mmCIF pdb/obsolete
-      touch PDB_MMCIF_READY
-    fi
-  }&
-
-  wait
-}
-
-######################################################################
-#
-# download_discoba_db
-#
-# Downloads Discoba-specific database (https://doi.org/10.5281/zenodo.5563073)
-# from Wheeler (https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0259871)
-# 
-# Required argumnents: None
-#
-# Returns: None
-#
-######################################################################
-
-download_discoba_db() {
-
-  mkdir -p $discoba_dir
-  cd $discoba_dir
-
-  if [ ! -f DISCOBA_READY ]; then
-    downloadFile "https://zenodo.org/record/5682928/files/discoba.fasta.gz?download=1" "discoba.fasta.gz"
-    mmseqs createdb discoba.fasta.gz discoba
-    mmseqs createindex discoba tmp4 --remove-tmp-files 1
-    rm -r tmp4
-    rm -f discoba.fasta.gz
-    touch DISCOBA_READY
+    downloadFile "https://opendata.mmseqs.org/colabfold/uniref30_2302_newtaxonomy.tar.gz" "uniref30_2302_newtaxonomy.tar.gz"
+    downloadFile "https://opendata.mmseqs.org/colabfold/pdb100_230517.fasta.gz" "pdb100_230517.fasta.gz"
+    downloadFile "https://opendata.mmseqs.org/colabfold/pdb100_foldseek_230517.tar.gz" "pdb100_foldseek_230517.tar.gz"
+    touch DOWNLOADS_READY
   fi
+
+  if [ ! -f PDB_MMCIF_READY ]; then
+    mkdir -p pdb/divided
+    mkdir -p pdb/obsolete
+
+    rsync -av --delete /cluster/gjb_lab/db/NOBACK/mirrors/pdb/data/structures/divided/mmCIF pdb/divided
+    rsync -av --delete /cluster/gjb_lab/db/NOBACK/mirrors/pdb/data/structures/obsolete/mmCIF pdb/obsolete
+    touch PDB_MMCIF_READY
+  fi
+
+  if [ ! -f UNIREF30_READY ]; then
+    tar -xzvf "${UNIREF30DB}.tar.gz"
+    mmseqs createindex "${UNIREF30DB}_db" tmp1 --remove-tmp-files 1 ${GPU_INDEX_PAR}
+
+    # replace mapping and taxonomy with rebuilt versions, see:
+    # https://github.com/sokrypton/ColabFold/wiki/MSA-Server-Database-History#2025-08-04-updated-uniref100_2302-taxonomypairing-files
+    if [ -e "uniref30_2302_newtaxonomy.tar.gz" ]; then
+      tar -xzvf "uniref30_2302_newtaxonomy.tar.gz"
+    fi
+
+    if [ -e ${UNIREF30DB}_db_mapping ]; then
+      # create binary, mmap-able taxonomy mapping, saves a few seconds of load time during pairing
+      TAXHEADER=$(od -An -N4 -t x4 "${UNIREF30DB}_db_mapping" | tr -d ' ')
+      # check if the file is already binary, it has a binary-encoded header that spells TAXM if so
+      if [ "${TAXHEADER}" != "0c170013" ]; then
+        mmseqs createbintaxmapping "${UNIREF30DB}_db_mapping" "${UNIREF30DB}_db_mapping.bin"
+        mv -f -- "${UNIREF30DB}_db_mapping.bin" "${UNIREF30DB}_db_mapping"
+      fi
+      ln -sf ${UNIREF30DB}_db_mapping ${UNIREF30DB}_db.idx_mapping
+    fi
+    if [ -e ${UNIREF30DB}_db_taxonomy ]; then
+      ln -sf ${UNIREF30DB}_db_taxonomy ${UNIREF30DB}_db.idx_taxonomy
+    fi
+    touch UNIREF30_READY
+  fi
+
+  if [ ! -f COLABDB_READY ]; then
+    tar -xzvf "${CFDB}.tar.gz"
+    mmseqs createindex "${CFDB}_db" tmp2 --remove-tmp-files 1 ${GPU_INDEX_PAR}
+    touch COLABDB_READY
+  fi
+
+  if [ ! -f PDB_READY ]; then
+    # for consistency with the other prebuilt databases
+    # make pdb also compatible with both gpu and cpu
+    if [ -n "${GPU}" ] || [ "${FAST_PREBUILT_DATABASES}" = "1" ]; then
+      mmseqs createdb pdb100_230517.fasta.gz pdb100_230517_tmp
+      mmseqs makepaddedseqdb pdb100_230517_tmp pdb100_230517
+      mmseqs rmdb pdb100_230517_tmp
+    else
+      mmseqs createdb pdb100_230517.fasta.gz pdb100_230517
+    fi
+    touch PDB_READY
+  fi
+
+  if [ ! -f PDB100_READY ]; then
+    tar -xzvf pdb100_foldseek_230517.tar.gz pdb100_a3m.ffdata pdb100_a3m.ffindex
+    touch PDB100_READY
+  fi
+
+  rm -f "${UNIREF30DB}.tar.gz"
+  rm -f "${CFDB}.tar.gz"
+  rm -f "pdb100_230517.fasta.gz"
+  rm -f "pdb100_foldseek_230517.tar.gz"
+  rm -f "uniref30_2302_newtaxonomy.tar.gz"
+  rm -rf tmp*
+
 }
 
 ######################################################################
@@ -206,14 +215,15 @@ cat<<EOF > $script
 ## -mods l_hard hostname ${target_node}
 ## -N colabfold_mirror
 ## -j y
+## -jc rhel9
 ## -o $HOME/colabfold_db_logs/\$JOB_NAME.\$JOB_ID
 $extra_args
 
 source ~/miniconda3/etc/profile.d/conda.sh
 conda activate mmseqs2
-rsync -e 'ssh -oStrictHostKeyChecking=no' --rsync-path=$CONDA_PREFIX/bin/rsync --delete -av $source_node:/opt/colabfold/ /opt/colabfold
-find /opt/colabfold -type d -exec chmod 0755 {} \;
-find /opt/colabfold -type f -exec chmod 0644 {} \;
+rsync -e 'ssh -oStrictHostKeyChecking=no' --rsync-path=$CONDA_PREFIX/bin/rsync --delete -av $source_node:/opt/data/colabfold/ /opt/data/colabfold
+find /opt/data/colabfold -type d -exec chmod 0755 {} \;
+find /opt/data/colabfold -type f -exec chmod 0644 {} \;
 
 EOF
 
@@ -304,7 +314,5 @@ distribute_db() {
   done
 }
 
-
 download_colabfold_db
-download_discoba_db
-distribute_db
+#distribute_db
