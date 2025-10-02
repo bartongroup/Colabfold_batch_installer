@@ -16,6 +16,11 @@ CONDA='conda'
 
 inDockerBuild=`uname -a|(grep -c buildkit || true)`
 
+if [[ -z "$CONDA_PREFIX" ]]; then
+	echo "Please activate your base environment prior to running this script..."
+	exit 1
+fi
+
 if [[ -z "${CONDA}" ]]; then
 	echo "Please install Miniconda3 or mamba prior to running this script..."
 	exit 1

@@ -12,8 +12,8 @@ dependencies:
   - bioconda::kalign2=2.04
   - bioconda::hhsuite=3.3.0
   - bioconda::mmseqs2=18.8cc5c
-  - conda-forge::jax
-  - conda-forge::jaxlib=0.5.0=cuda*
+  - conda-forge::jax=0.4.23 # breaking behaviour change in jax 0.4.24
+  - conda-forge::jaxlib=0.4.23.0=cuda*
   - conda-forge::chex=0.1.81
   - nvidia::cuda-nvcc=12.6.*
   - conda-forge::biopython=1.82
