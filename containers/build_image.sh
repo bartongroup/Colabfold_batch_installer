@@ -17,11 +17,17 @@ if [[ ! -e "colabfold_batch.yaml" ]]; then
 fi
 
 version=$(grep "ColabFold.git" colabfold_batch.yaml|cut -d@ -f3|sed 's/^v//')
+sif_file="colabfold_${version}.sif"
 echo "Building version ${version}..."
 
-docker buildx build --platform linux/amd64 -f containers/Dockerfile -t colabfold_batch:${version} --load .
-docker save colabfold_batch:${version} > containers/colabfold_batch.${version}.tar
+if [[ -e "${sif_file}" ]]; then
+	rm -v ${sif_file}
+fi
 
-echo
-echo "The singularity container can now be built on a linux host using: "
-echo "singularity build colabfold_batch.${version}.sif docker-archive://colabfold_batch.${version}.tar"
+docker buildx prune -a -f
+singularity cache clean -f
+
+docker buildx build --platform linux/amd64 -f containers/Dockerfile -t colabfold_batch:${version} --load .
+docker buildx prune -f
+singularity build ${sif_file} docker-daemon://colabfold_batch:${version}
+
